@@ -1,0 +1,2 @@
+# boto3 já vem incluído no runtime Python da Lambda.
+# Adicione aqui dependências de produção, se precisar.

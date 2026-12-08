@@ -1,0 +1,219 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: API de pedidos serverless - projeto de estudo para AWS Certified Developer (DVA-C02)
+
+Parameters:
+  EmailNotificacoes:
+    Type: String
+    Default: ""
+    Description: E-mail para receber confirmações de pedido e alertas (opcional)
+
+Conditions:
+  TemEmail: !Not [!Equals [!Ref EmailNotificacoes, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]       # Graviton: mais barato que x86
+    MemorySize: 256
+    Timeout: 10
+    Tracing: Active              # X-Ray
+    CodeUri: src/
+    LoggingConfig:
+      LogFormat: JSON
+      ApplicationLogLevel: INFO
+      SystemLogLevel: WARN
+    Environment:
+      Variables:
+        TABELA_PEDIDOS: !Ref TabelaPedidos
+
+Resources:
+  # ---------------------------------------------------------------- Autenticação
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AWS::StackName}-usuarios
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  # ---------------------------------------------------------------- API
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          ThrottlingRateLimit: 10
+          ThrottlingBurstLimit: 20
+      Auth:
+        DefaultAuthorizer: CognitoAuth
+        Authorizers:
+          CognitoAuth:
+            UserPoolArn: !GetAtt UserPool.Arn
+
+  # ---------------------------------------------------------------- Dados
+  TabelaPedidos:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pedido_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pedido_id
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+
+  SegredoGateway:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Chave de API do gateway de pagamento (fictício)
+      GenerateSecretString:
+        SecretStringTemplate: "{}"
+        GenerateStringKey: api_key
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  # ---------------------------------------------------------------- Mensageria
+  FilaCobrancaDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600   # 14 dias, o máximo
+      SqsManagedSseEnabled: true
+
+  FilaCobranca:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60             # pelo menos 6x o timeout da Lambda consumidora
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FilaCobrancaDLQ.Arn
+        maxReceiveCount: 3
+
+  TopicoConfirmacao:
+    Type: AWS::SNS::Topic
+
+  TopicoAlertas:
+    Type: AWS::SNS::Topic
+
+  AssinaturaConfirmacao:
+    Type: AWS::SNS::Subscription
+    Condition: TemEmail
+    Properties:
+      TopicArn: !Ref TopicoConfirmacao
+      Protocol: email
+      Endpoint: !Ref EmailNotificacoes
+
+  AssinaturaAlertas:
+    Type: AWS::SNS::Subscription
+    Condition: TemEmail
+    Properties:
+      TopicArn: !Ref TopicoAlertas
+      Protocol: email
+      Endpoint: !Ref EmailNotificacoes
+
+  # ---------------------------------------------------------------- Funções
+  CriarPedidoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pedidos.criar.handler
+      Environment:
+        Variables:
+          FILA_COBRANCA_URL: !Ref FilaCobranca
+      Policies:
+        # Menor privilégio: só as ações que a função usa
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem]
+              Resource: !GetAtt TabelaPedidos.Arn
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt FilaCobranca.QueueName
+      Events:
+        Criar:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /pedidos
+            Method: post
+
+  ConsultarPedidoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pedidos.consultar.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt TabelaPedidos.Arn
+      Events:
+        Consultar:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /pedidos/{pedido_id}
+            Method: get
+
+  ProcessarCobrancaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pedidos.cobranca.handler
+      Environment:
+        Variables:
+          TOPICO_CONFIRMACAO_ARN: !Ref TopicoConfirmacao
+          SEGREDO_GATEWAY_ID: !Ref SegredoGateway
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt TabelaPedidos.Arn
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt TopicoConfirmacao.TopicName
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref SegredoGateway
+      Events:
+        Fila:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt FilaCobranca.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  # ---------------------------------------------------------------- Monitoramento
+  AlarmeDLQ:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Cobranças falharam e caíram na DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt FilaCobrancaDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicoAlertas]
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${Api}.execute-api.${AWS::Region}.amazonaws.com/prod
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  FilaDLQUrl:
+    Value: !Ref FilaCobrancaDLQ
